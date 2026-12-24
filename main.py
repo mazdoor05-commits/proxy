@@ -1440,26 +1440,89 @@ def classify_ip_metadata(geo_data: dict, port_str: str):
     return False, "Other", 1.0 + port_bonus, country, display_isp, None
 
 
-async def fetch_ip_intel(client: httpx.AsyncClient, proxy_ip: str) -> dict:
-    global _last_geo_call
-    async with _geo_rate_lock:
-        now = time_module.time()
-        elapsed = now - _last_geo_call
-        if elapsed < 0.08:
-            await asyncio.sleep(0.08 - elapsed)
-        _last_geo_call = time_module.time()
+# ---- ip-api batch lookup: 100 IPs per request, well inside the free limit (15 batch requests/min) ----
+_GEO_BATCH_URL = "http://ip-api.com/batch?fields=status,country,isp,org,as,mobile,hosting,query"
+_GEO_MIN_GAP = 4.2            # seconds between batch requests (15/min limit => 4.0s minimum)
+_geo_pending: list = []       # [(ip, future), ...]
+_geo_task = None
+_geo_loop = None
+_geo_client = None
+_geo_next_ok = 0.0
 
+
+async def _geo_flusher():
+    global _geo_task, _geo_next_ok
+    idle = 0.0
     try:
-        resp = await client.get(
-            f"http://ip-api.com/json/{proxy_ip}?fields=status,country,isp,org,as,mobile,hosting",
-            timeout=2.0,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get("status") == "success":
-                return data
-    except Exception:
-        pass
+        while idle < 5.0:
+            if not _geo_pending:
+                await asyncio.sleep(0.25)
+                idle += 0.25
+                continue
+            idle = 0.0
+            waited = 0.0
+            while len(_geo_pending) < 100 and waited < 1.0:   # let a batch fill up a little
+                await asyncio.sleep(0.1)
+                waited += 0.1
+            gap = _geo_next_ok - time_module.time()
+            if gap > 0:
+                await asyncio.sleep(gap)
+            batch = [(ip, fut) for ip, fut in _geo_pending[:100] if not fut.done()]
+            del _geo_pending[:100]
+            if not batch:
+                continue
+            _geo_next_ok = time_module.time() + _GEO_MIN_GAP
+            results: dict = {}
+            retry = False
+            try:
+                resp = await _geo_client.post(
+                    _GEO_BATCH_URL, json=list({ip for ip, _ in batch}), timeout=8.0
+                )
+                if resp.status_code == 200:
+                    for item in resp.json():
+                        if isinstance(item, dict) and item.get("status") == "success":
+                            results[item.get("query")] = item
+                elif resp.status_code == 429:
+                    try:
+                        ttl = int(resp.headers.get("X-Ttl", "30"))
+                    except ValueError:
+                        ttl = 30
+                    _geo_next_ok = time_module.time() + min(max(ttl, 5), 90)
+                    retry = True
+            except Exception:
+                pass
+            if retry:
+                _geo_pending[0:0] = batch      # try the same batch again after the cool-down
+                continue
+            for ip, fut in batch:
+                if not fut.done():
+                    fut.set_result(results.get(ip, {}))
+    finally:
+        _geo_task = None
+        for _, fut in _geo_pending:
+            if not fut.done():
+                fut.set_result({})
+        _geo_pending.clear()
+
+
+async def fetch_ip_intel(client: httpx.AsyncClient, proxy_ip: str) -> dict:
+    global _geo_task, _geo_loop, _geo_client
+    loop = asyncio.get_running_loop()
+    if _geo_loop is not loop:          # new event loop (bot restarted in-process): reset state
+        _geo_pending.clear()
+        _geo_task = None
+        _geo_loop = loop
+    _geo_client = client
+    fut = loop.create_future()
+    _geo_pending.append((proxy_ip, fut))
+    if _geo_task is None or _geo_task.done():
+        _geo_task = asyncio.create_task(_geo_flusher())
+    try:
+        data = await asyncio.wait_for(fut, timeout=30.0)
+    except asyncio.TimeoutError:
+        data = {}
+    if data:
+        return data
 
     try:
         resp = await client.get(f"https://ipinfo.io/{proxy_ip}/json", timeout=3)
@@ -1763,8 +1826,8 @@ async def validate_proxy(
                     type_rank = 0.5
             else:
                 country = "Unknown"
-                proxy_type = "Residential"
-                type_rank = 1.5
+                proxy_type = "Unknown"      # lookup failed: don't pretend it's residential
+                type_rank = 1.0
                 isp_name = "Unknown ISP"
 
             async with _ip_cache_lock:
@@ -1870,11 +1933,57 @@ def format_uptime() -> str:
         return f"{hrs}h {mins:02d}m {secs:02d}s"
     return f"{mins}m {secs:02d}s"
 
+import gzip
+import hashlib
+import json
+import types as _types
+import traceback as _traceback
+
 LAST_OFF_AT: float | None = None     # when the previous run was last seen alive
 LAST_DOWN_FOR: float | None = None   # how long the bot was offline before this start
 _HEARTBEAT_MSG_ID: int | None = None
 _HEARTBEAT_TAG = "💓 Bot heartbeat"
 _HEARTBEAT_RE = re.compile(r"\[(\d{9,11})\]")
+_STATE_FILENAME = "bot_state.json.gz"
+
+SEEN_TTL = 24 * 3600        # "new only" skips proxies that were live in the last 24h
+SEEN_MAX = 150_000
+SAMPLE_PER_SOURCE = 25      # proxies sampled per source to measure its live rate
+
+
+def _fresh_store() -> dict:
+    return {
+        "v": 1,
+        "src": {},        # source key -> {"n": tested samples, "l": live samples, "f": fail streak, "t": last time, "u": label}
+        "seen": {},       # "ip:port" -> epoch seconds when it was last delivered live
+        "cfg": {"new_only": False},
+        "sched": {"on": False, "hours": 6, "qty": 0, "last": 0.0},
+        "last_job": {},
+        "last_dm": 0.0,
+        "partial": {},    # progress backup of a running job (live proxies found so far)
+    }
+
+
+_STORE: dict = _fresh_store()
+_STORE_DIRTY = False
+_JOB_INFO: dict = {}
+_store_lock = None
+_store_lock_loop = None
+_scheduler_task = None
+
+
+def _get_store_lock():
+    global _store_lock, _store_lock_loop
+    loop = asyncio.get_running_loop()
+    if _store_lock is None or _store_lock_loop is not loop:
+        _store_lock = asyncio.Lock()
+        _store_lock_loop = loop
+    return _store_lock
+
+
+def _mark_dirty():
+    global _STORE_DIRTY
+    _STORE_DIRTY = True
 
 
 def format_ago(secs: float) -> str:
@@ -1897,53 +2006,459 @@ def format_last_off() -> str:
     return f"{format_ago(time_module.time() - LAST_OFF_AT)} ago (down {format_ago(LAST_DOWN_FOR or 0)})"
 
 
+# ------------------------- source learning -------------------------
+def _src_key(scraper) -> str:
+    return hashlib.md5(scraper.get_url().encode("utf-8")).hexdigest()[:8]
+
+
+def _src_label(scraper) -> str:
+    u = scraper.get_url()
+    m = re.match(r"https?://raw\.githubusercontent\.com/([^/]+/[^/]+)/[^/]+/(.+)$", u)
+    if m:
+        return f"{m.group(1)}:{m.group(2).split('/')[-1]}"[:48]
+    return re.sub(r"^https?://(www\.)?", "", u)[:48]
+
+
+def _global_live_rate() -> float:
+    srcs = _STORE["src"].values()
+    n = sum(s.get("n", 0) for s in srcs)
+    l = sum(s.get("l", 0) for s in srcs)
+    return (l / n) if n >= 200 else 0.0
+
+
+def _source_should_skip(key: str, now: float) -> bool:
+    """Skip a source for 24h after 3 failed runs in a row, or 80+ tested samples with zero live."""
+    st = _STORE["src"].get(key)
+    if not st or now - st.get("t", 0) >= 86400:   # always retry once a day
+        return False
+    if st.get("f", 0) >= 3:
+        return True
+    return st.get("n", 0) >= 80 and st.get("l", 0) == 0
+
+
+def _source_weight_mult(key: str) -> float:
+    st = _STORE["src"].get(key)
+    base = _global_live_rate()
+    if not st or base <= 0 or st.get("n", 0) < 30:
+        return 1.0
+    ratio = (st.get("l", 0) / st["n"]) / base
+    return max(0.5, min(1.8, ratio ** 0.5))
+
+
+def _update_source_stats(started: set, src_yield: dict, src_err: set, labels: dict, sample_res: dict, now: float):
+    ok = sum(1 for k in started if k in src_yield)
+    healthy = bool(started) and ok / len(started) >= 0.3   # if the network was down, don't blame sources
+    for key in started:
+        st = _STORE["src"].setdefault(key, {"n": 0.0, "l": 0.0, "f": 0, "t": 0.0})
+        st["u"] = labels.get(key, st.get("u", ""))
+        r = sample_res.get(key)
+        if r:
+            st["n"] = round(st["n"] * 0.9 + r[0], 2)   # recent runs matter more
+            st["l"] = round(st["l"] * 0.9 + r[1], 2)
+            st["t"] = now
+        if healthy:
+            if key in src_err or (key in src_yield and src_yield[key] == 0):
+                st["f"] = st.get("f", 0) + 1
+                st["t"] = now
+            elif key in src_yield:
+                st["f"] = 0
+    if len(_STORE["src"]) > 2500:   # keep the file small
+        for k in sorted(_STORE["src"], key=lambda k: _STORE["src"][k].get("t", 0))[: len(_STORE["src"]) - 2000]:
+            _STORE["src"].pop(k, None)
+    _mark_dirty()
+
+
+# ------------------------- "new only" memory (24h) -------------------------
+def _seen_prune(now: float):
+    seen = _STORE["seen"]
+    cutoff = now - SEEN_TTL
+    for p in [p for p, ts in seen.items() if ts < cutoff]:
+        del seen[p]
+    if len(seen) > SEEN_MAX:
+        for p in sorted(seen, key=seen.get)[: len(seen) - SEEN_MAX]:
+            del seen[p]
+
+
+def _seen_add(proxies, now: float):
+    seen = _STORE["seen"]
+    for p in proxies:
+        seen[p] = int(now)
+    _mark_dirty()
+
+
+def _drop_recently_live(pool: dict) -> int:
+    """Removes proxies from the pool that were delivered live within the last 24h."""
+    seen = _STORE["seen"]
+    cutoff = time_module.time() - SEEN_TTL
+    hit = [p for p in pool if seen.get(p, 0) >= cutoff]
+    for p in hit:
+        del pool[p]
+    return len(hit)
+
+
+# ------------------------- persistence (pinned document in the admin's private chat) -------------------------
+def _heartbeat_caption() -> str:
+    now = time_module.time()
+    stamp = time_module.strftime("%Y-%m-%d %H:%M:%S UTC", time_module.gmtime(now))
+    return f"{_HEARTBEAT_TAG}\nLast seen alive: {stamp} [{int(now)}]\n(bot memory backup, keep this message pinned)"
+
+
+def _store_dump() -> bytes:
+    _seen_prune(time_module.time())
+    return gzip.compress(json.dumps(_STORE, separators=(",", ":"), default=str).encode("utf-8"))
+
+
+def _store_merge(data):
+    if not isinstance(data, dict):
+        return
+    base = _fresh_store()
+    for k, default in base.items():
+        if k in data and isinstance(data[k], type(default)):
+            if k in ("cfg", "sched"):
+                default.update(data[k])
+            else:
+                base[k] = data[k]
+    _STORE.clear()
+    _STORE.update(base)
+    STATE["new_only"] = bool(_STORE["cfg"].get("new_only", False))
+
+
 async def _heartbeat_load(bot):
-    """Reads the previous 'last seen alive' time from the pinned message in the admin's private chat."""
+    """Reads last-alive time and the saved memory (source stats, 24h list, settings) from the pinned message."""
     global LAST_OFF_AT, LAST_DOWN_FOR, _HEARTBEAT_MSG_ID
     if not ADMINS:
         return
     try:
         chat = await bot.get_chat(ADMINS[0])
         pm = getattr(chat, "pinned_message", None)
-        txt = (getattr(pm, "text", None) or "") if pm else ""
-        if txt.startswith(_HEARTBEAT_TAG):
-            m = _HEARTBEAT_RE.search(txt)
-            if m:
-                _HEARTBEAT_MSG_ID = pm.message_id
-                LAST_OFF_AT = float(m.group(1))
-                LAST_DOWN_FOR = max(0.0, BOT_START_TIME - LAST_OFF_AT)
+        if not pm:
+            return
+        text = getattr(pm, "caption", None) or getattr(pm, "text", None) or ""
+        if not text.startswith(_HEARTBEAT_TAG):
+            return
+        m = _HEARTBEAT_RE.search(text)
+        if m:
+            LAST_OFF_AT = float(m.group(1))
+            LAST_DOWN_FOR = max(0.0, time_module.time() - LAST_OFF_AT)
+        doc = getattr(pm, "document", None)
+        if doc:
+            _HEARTBEAT_MSG_ID = pm.message_id
+            try:
+                tg_file = await bot.get_file(doc.file_id)
+                raw = bytes(await tg_file.download_as_bytearray())
+                _store_merge(json.loads(gzip.decompress(raw).decode("utf-8")))
+            except Exception as exc:
+                print(f"[STATE] load failed: {type(exc).__name__}: {exc}")
     except Exception as exc:
         print(f"[HEARTBEAT] load failed: {type(exc).__name__}: {exc}")
 
 
+def _msg_gone(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(x in low for x in ("not found", "can't be edited", "message_id_invalid", "message to edit"))
+
+
+async def _store_save(bot) -> bool:
+    """Writes the memory file into the pinned message (creates + pins it the first time)."""
+    global _HEARTBEAT_MSG_ID, _STORE_DIRTY
+    if not ADMINS:
+        return False
+    from telegram import InputMediaDocument
+    async with _get_store_lock():
+        admin_id = ADMINS[0]
+        payload = _store_dump()
+        caption = _heartbeat_caption()
+        if _HEARTBEAT_MSG_ID is not None:
+            try:
+                await bot.edit_message_media(
+                    chat_id=admin_id,
+                    message_id=_HEARTBEAT_MSG_ID,
+                    media=InputMediaDocument(
+                        media=InputFile(io.BytesIO(payload), filename=_STATE_FILENAME),
+                        caption=caption,
+                    ),
+                )
+                _STORE_DIRTY = False
+                return True
+            except Exception as exc:
+                if "not modified" in str(exc).lower():
+                    _STORE_DIRTY = False
+                    return True
+                if not _msg_gone(exc):
+                    print(f"[STATE] save failed: {type(exc).__name__}: {exc}")
+                    return False
+                _HEARTBEAT_MSG_ID = None   # deleted by the admin: create a fresh one below
+        try:
+            msg = await bot.send_document(
+                chat_id=admin_id,
+                document=InputFile(io.BytesIO(payload), filename=_STATE_FILENAME),
+                caption=caption,
+                disable_notification=True,
+            )
+            _HEARTBEAT_MSG_ID = msg.message_id
+            await bot.pin_chat_message(chat_id=admin_id, message_id=msg.message_id, disable_notification=True)
+            _STORE_DIRTY = False
+            return True
+        except Exception as exc:
+            print(f"[STATE] create failed: {type(exc).__name__}: {exc}")
+            return False
+
+
 async def _heartbeat_save(bot):
-    """Writes 'last seen alive' into a pinned message so it survives container restarts."""
+    """Cheap 'I'm alive' update: only edits the caption of the pinned message."""
     global _HEARTBEAT_MSG_ID
     if not ADMINS:
         return
-    now = time_module.time()
-    stamp = time_module.strftime("%Y-%m-%d %H:%M:%S UTC", time_module.gmtime(now))
-    text = f"{_HEARTBEAT_TAG}\nLast seen alive: {stamp} [{int(now)}]"
-    admin_id = ADMINS[0]
-    try:
-        if _HEARTBEAT_MSG_ID is not None:
-            try:
-                await bot.edit_message_text(chat_id=admin_id, message_id=_HEARTBEAT_MSG_ID, text=text)
+    if _HEARTBEAT_MSG_ID is None:
+        await _store_save(bot)
+        return
+    async with _get_store_lock():
+        try:
+            await bot.edit_message_caption(
+                chat_id=ADMINS[0], message_id=_HEARTBEAT_MSG_ID, caption=_heartbeat_caption()
+            )
+            return
+        except Exception as exc:
+            if "not modified" in str(exc).lower():
                 return
-            except Exception as exc:
-                low = str(exc).lower()
-                if "not modified" in low:
-                    return
-                if "not found" in low or "can't be edited" in low or "message_id_invalid" in low:
-                    _HEARTBEAT_MSG_ID = None  # deleted by the admin: create a fresh one below
-                else:
-                    print(f"[HEARTBEAT] edit failed: {type(exc).__name__}: {exc}")
-                    return
-        msg = await bot.send_message(chat_id=admin_id, text=text, disable_notification=True)
-        _HEARTBEAT_MSG_ID = msg.message_id
-        await bot.pin_chat_message(chat_id=admin_id, message_id=msg.message_id, disable_notification=True)
-    except Exception as exc:
-        print(f"[HEARTBEAT] save failed: {type(exc).__name__}: {exc}")
+            if not _msg_gone(exc):
+                print(f"[HEARTBEAT] edit failed: {type(exc).__name__}: {exc}")
+                return
+            _HEARTBEAT_MSG_ID = None
+    await _store_save(bot)
+
+
+def _save_soon(bot):
+    asyncio.create_task(_store_save(bot))
+
+
+# ------------------------- recovery of an interrupted job -------------------------
+PARTIAL_SAVE_EVERY = 180   # seconds between progress backups while a job is checking
+PARTIAL_MAX = 20_000       # most live proxies kept in a backup
+
+
+def _partial_snapshot(live_results, checked, total, started) -> dict:
+    return {
+        "t": time_module.time(),
+        "started": float(started),
+        "checked": int(checked),
+        "total": int(total),
+        "new_only": bool(STATE.get("new_only")),
+        "live": list(live_results[-PARTIAL_MAX:]),
+    }
+
+
+async def _deliver_partial(bot, why: str = "restart") -> bool:
+    """Sends the proxies a job had found before it was interrupted and makes them usable in the menus."""
+    part = _STORE.get("partial") or {}
+    if not part or not ADMINS:
+        return False
+    live = [p for p in (part.get("live") or []) if isinstance(p, dict) and p.get("proxy")]
+    checked = int(part.get("checked", 0))
+    total = int(part.get("total", 0))
+    pct = int(checked / total * 100) if total else 0
+    ago = format_ago(time_module.time() - float(part.get("t", time_module.time())))
+    _STORE["partial"] = {}
+    _mark_dirty()
+
+    kb = build_main_keyboard()
+    if live:
+        pref_type = STATE.get("preferred_type", "all")
+        live.sort(key=lambda x: _priority_sort_key(x, pref_type))
+        STATE["live_proxies"] = live
+        _seen_add([p["proxy"] for p in live], time_module.time())
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔥 Residential", callback_data="cat:residential:0"),
+                InlineKeyboardButton("⚡ HTTPS", callback_data="cat:https:0"),
+            ],
+            [
+                InlineKeyboardButton("🌐 SOCKS5", callback_data="cat:socks5:0"),
+                InlineKeyboardButton("💠 HTTP", callback_data="cat:http:0"),
+            ],
+            [
+                InlineKeyboardButton(f"📦 Download All ({len(live)})", callback_data="dl:all"),
+                InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home"),
+            ],
+        ])
+
+    cause = "the bot restarted" if why == "restart" else "the job crashed"
+    text = (
+        f"{pe('⚠️')} <b>A job was interrupted</b> because {cause}.\n"
+        f"Last backup: <code>{ago} ago</code>  •  checked <code>{checked:,}</code> of <code>{total:,}</code> (<code>{pct}%</code>)\n"
+    )
+    if live:
+        text += f"{pe('✅')} Recovered <b>{len(live):,}</b> live proxies found before it stopped (file below)."
+    else:
+        text += "No live proxies had been found yet, so there is nothing to recover."
+    if _STORE["sched"].get("on"):
+        text += "\n⏰ Auto-run is ON, so a new run will start shortly."
+    else:
+        text += "\nPress Scrap to start a new run."
+
+    for admin_id in ADMINS:
+        try:
+            await bot.send_message(chat_id=admin_id, text=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            if live:
+                content = "\n".join(p["proxy"] for p in live) + "\n"
+                await bot.send_document(
+                    chat_id=admin_id,
+                    document=InputFile(io.BytesIO(content.encode("utf-8")), filename="proxies_partial.txt"),
+                    caption=f"{pe('📦')} <b>proxies_partial.txt</b> — <code>{len(live)}</code> live proxies",
+                    parse_mode=ParseMode.HTML,
+                )
+        except Exception as exc:
+            print(f"[RECOVERY] send failed for {admin_id}: {type(exc).__name__}: {exc}")
+    return True
+
+
+async def _recover_interrupted_job(bot):
+    """Runs at startup: if the previous run died mid-job, hand over what it had found."""
+    if not _STORE.get("partial"):
+        return
+    await _deliver_partial(bot, "restart")
+    s = _STORE["sched"]
+    if s.get("on"):   # auto-run: start a fresh run about 2 minutes after the restart
+        s["last"] = time_module.time() - float(s.get("hours", 6)) * 3600 + 100
+    _mark_dirty()
+    await _store_save(bot)
+
+
+# ------------------------- startup notice, status, scheduler -------------------------
+async def _startup_notice(bot):
+    now = time_module.time()
+    if now - float(_STORE.get("last_dm", 0)) < 120:   # don't spam during a crash loop
+        return
+    if LAST_OFF_AT is None:
+        text = f"{pe('🟢')} <b>Bot started</b>\n<i>No previous run on record.</i>"
+    else:
+        text = (
+            f"{pe('🟢')} <b>Bot is back online</b>\n"
+            f"🔌 Last seen alive: <code>{format_ago(now - LAST_OFF_AT)} ago</code>\n"
+            f"⏱ Was down for about <code>{format_ago(LAST_DOWN_FOR or 0)}</code>\n"
+            "<i>If this repeats often, check the Choreo logs for OOMKilled / exit code 137.</i>"
+        )
+    for admin_id in ADMINS:
+        try:
+            await bot.send_message(chat_id=admin_id, text=text, parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            print(f"[NOTICE] failed for {admin_id}: {type(exc).__name__}: {exc}")
+    _STORE["last_dm"] = now
+    _mark_dirty()
+
+
+def _sched_due(now: float) -> bool:
+    s = _STORE["sched"]
+    return (
+        bool(s.get("on"))
+        and not STATE["is_running"]
+        and (now - float(s.get("last", 0))) >= float(s.get("hours", 6)) * 3600
+    )
+
+
+async def _scheduler_loop(app):
+    await asyncio.sleep(90)   # let startup finish and the saved state load first
+    while True:
+        try:
+            now = time_module.time()
+            if ADMINS and _sched_due(now):
+                s = _STORE["sched"]
+                s["last"] = now          # set first so a crash can't cause a rapid re-run loop
+                _mark_dirty()
+                msg = await app.bot.send_message(chat_id=ADMINS[0], text=f"{pe('⏰')} <b>Scheduled run starting...</b>", parse_mode=ParseMode.HTML)
+                ctx = _types.SimpleNamespace(bot=app.bot)
+                await run_scrape_and_check_job(
+                    chat_id=msg.chat_id,
+                    message_id=msg.message_id,
+                    target_limit=(int(s.get("qty") or 0) or None),
+                    context=ctx,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[SCHEDULER] {type(exc).__name__}: {exc}")
+        await asyncio.sleep(60)
+
+
+def build_auto_menu():
+    s = _STORE["sched"]
+    on = bool(s.get("on"))
+    hours = int(s.get("hours", 6))
+    qty = int(s.get("qty") or 0)
+    nxt = ""
+    if on:
+        remaining = hours * 3600 - (time_module.time() - float(s.get("last", 0)))
+        nxt = "<code>now</code>" if remaining <= 0 else f"in <code>{format_ago(remaining)}</code>"
+    type_label = PROXY_TYPE_OPTIONS.get(STATE.get("preferred_type", "all"), "All")
+    text = (
+        f"{pe('⏰')} <b>AUTO-RUN</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"Status: <b>{'ON' if on else 'OFF'}</b>\n"
+        f"Every: <code>{hours}h</code>\n"
+        f"Target: <code>{'MAX' if qty == 0 else qty}</code>\n"
+        f"Type: <code>{html.escape(str(type_label))}</code>  •  New only: <code>{'ON' if STATE.get('new_only') else 'OFF'}</code>\n"
+        + (f"Next run: {nxt}\n" if on else "")
+        + "\n<i>Each run scrapes, checks and sends you the fresh file. It uses your current type and New-only settings.</i>"
+    )
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔴 Turn OFF" if on else "🟢 Turn ON", callback_data="auto:toggle")],
+        [InlineKeyboardButton(("✅ " if hours == h else "") + f"{h}h", callback_data=f"auto:h:{h}") for h in (3, 6, 12, 24)],
+        [InlineKeyboardButton(("✅ " if qty == q else "") + ("MAX" if q == 0 else str(q)), callback_data=f"auto:q:{q}") for q in (0, 100, 500)],
+        [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
+    ])
+    return text, kb
+
+
+def build_status_text() -> str:
+    now = time_module.time()
+    line = "━━━━━━━━━━━━━━━━━━━━━━"
+    s = _STORE["sched"]
+    lj = _STORE.get("last_job") or {}
+    srcs = _STORE["src"]
+    base = _global_live_rate()
+    ranked = sorted(
+        ((st["l"] / st["n"], k, st) for k, st in srcs.items() if st.get("n", 0) >= 30),
+        key=lambda x: -x[0],
+    )
+    skipped_now = sum(1 for k in srcs if _source_should_skip(k, now))
+    seen_fresh = sum(1 for ts in _STORE["seen"].values() if ts >= now - SEEN_TTL)
+    out = [
+        f"{pe('📈')} <b>STATUS</b>",
+        line,
+        f"🕒 Uptime  <code>{format_uptime()}</code>",
+        f"🔌 Last off  <code>{format_last_off()}</code>",
+        f"💾 Memory  <code>{_current_rss_mb():.0f} / {DETECTED_RAM_MB:.0f} MB</code>",
+        f"⚙️ Job  <code>{'RUNNING' if STATE['is_running'] else 'idle'}</code>",
+        f"📌 Memory backup  <code>{'pinned ✅' if _HEARTBEAT_MSG_ID is not None else 'not saved yet ⚠️'}</code>",
+        line,
+    ]
+    if lj:
+        out += [
+            "🧾 <b>LAST JOB</b>",
+            f"├ Finished  <code>{format_ago(now - lj.get('t', now))} ago</code>",
+            f"├ Live  <code>{lj.get('live', 0):,}</code> of <code>{lj.get('checked', 0):,}</code> checked",
+            f"├ Hit rate  <code>{(lj.get('live', 0) / lj['checked'] * 100) if lj.get('checked') else 0:.2f}%</code>",
+            f"├ Took  <code>{format_ago(lj.get('dur', 0))}</code>",
+            f"└ New-only  <code>{'ON (skipped ' + format(lj.get('skipped_seen', 0), ',') + ')' if lj.get('new_only') else 'OFF'}</code>",
+        ]
+    else:
+        out.append("<i>No finished job on record yet.</i>")
+    out += [
+        line,
+        "🛰 <b>SOURCES</b>",
+        f"├ Tracked  <code>{len(srcs)}</code>  •  skipped now  <code>{skipped_now}</code>",
+        f"└ Average live rate  <code>{base * 100:.2f}%</code>" if base else "└ <i>Still learning (needs a few runs)</i>",
+    ]
+    for rate, k, st in ranked[:5]:
+        out.append(f"   🏆 <code>{html.escape(st.get('u', k))}</code> {rate * 100:.1f}%")
+    out += [
+        line,
+        f"🆕 Skipped list (live &lt;24h)  <code>{seen_fresh:,}</code>",
+        f"⏰ Auto-run  <code>{'ON every ' + str(s.get('hours', 6)) + 'h' if s.get('on') else 'OFF'}</code>",
+    ]
+    return "\n".join(out)
+
 
 def build_main_menu_text() -> str:
     live_list = STATE["live_proxies"]
@@ -2001,6 +2516,19 @@ def build_main_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(toggle_text, callback_data="menu:perf_toggle"),
+        ],
+        [
+            InlineKeyboardButton(
+                f"🆕 New only (skip live <24h): {'ON' if STATE.get('new_only') else 'OFF'}",
+                callback_data="menu:newonly",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                f"⏰ Auto-run: {'ON ' + str(_STORE['sched'].get('hours', 6)) + 'h' if _STORE['sched'].get('on') else 'OFF'}",
+                callback_data="menu:auto",
+            ),
+            InlineKeyboardButton("📈 Status", callback_data="menu:status"),
         ],
         [
             InlineKeyboardButton(f"📊 Workers: {STATE['workers']}", callback_data="menu:workers"),
@@ -2157,7 +2685,7 @@ def build_check_panel(*, pct, bar, target_str, checked_count, total_candidates, 
     )
 
 
-async def run_scrape_and_check_job(
+async def _run_scrape_and_check_job_impl(
     chat_id: int,
     message_id: int,
     target_limit: int | None,
@@ -2193,6 +2721,15 @@ async def run_scrape_and_check_job(
 
     # ---------------- STEP 1: SCRAPING RAW PROXIES ----------------
     raw_pool: dict[str, tuple[str, float]] = {}
+    sample_map: dict[str, list[str]] = {}     # sampled proxy -> source keys (to measure each source's live rate)
+    sample_res: dict[str, list[int]] = {}     # source key -> [tested, live]
+    src_started: set[str] = set()
+    src_yield: dict[str, int] = {}
+    src_err: set[str] = set()
+    src_label: dict[str, str] = {}
+    skipped_sources = 0
+    skipped_seen = 0
+    now_ts = time_module.time()
     sources_total = len(SCRAPERS)
     sources_done = 0
     active_threads = 0
@@ -2224,17 +2761,31 @@ async def run_scrape_and_check_job(
     ) as client:
 
         async def fetch_source(scraper: Scraper):
-            nonlocal sources_done, active_threads
+            nonlocal sources_done, active_threads, skipped_sources
             if STATE["cancel_requested"]:
                 return
             async with scrape_sem:
                 if STATE["cancel_requested"]:
                     return
+                src_key = _src_key(scraper)
+                if _source_should_skip(src_key, now_ts):   # learned: this source keeps failing / has no live proxies
+                    skipped_sources += 1
+                    sources_done += 1
+                    return
+                src_started.add(src_key)
+                src_label[src_key] = _src_label(scraper)
+                src_mult = _source_weight_mult(src_key)     # learned: boost good sources, demote weak ones
                 active_threads += 1
                 try:
-                    triples = await asyncio.wait_for(scraper.scrape(client), timeout=15.0)
+                    triples = list(await asyncio.wait_for(scraper.scrape(client), timeout=15.0))
+                    src_yield[src_key] = len(triples)
+                    src_label[src_key] = _src_label(scraper)
+                    if triples:
+                        for _t in random.sample(triples, min(SAMPLE_PER_SOURCE, len(triples))):
+                            sample_map.setdefault(_t[0], []).append(src_key)
                     added_now = 0
                     for proxy_str, proto, weight in triples:
+                        weight = weight * src_mult
                         existing = raw_pool.get(proxy_str)
                         if existing is None:
                             raw_pool[proxy_str] = (proto, weight)
@@ -2252,6 +2803,7 @@ async def run_scrape_and_check_job(
                             tag="SCRAPE",
                         )
                 except Exception as exc:
+                    src_err.add(src_key)
                     is_timeout = isinstance(exc, (TimeoutError, httpx.TimeoutException))
                     is_429 = "HTTP 429" in str(exc)
                     if not is_timeout and not is_429:
@@ -2294,6 +2846,21 @@ async def run_scrape_and_check_job(
             scrape_done_event.set()
             ui_task.cancel()
 
+    if STATE.get("new_only"):
+        skipped_seen = _drop_recently_live(raw_pool)
+        if skipped_seen:
+            push_live_log(
+                live_logs,
+                f"Skipped <code>{skipped_seen:,}</code> proxies that were live in the last 24h",
+                tag="NEW",
+            )
+
+    def _commit_source_stats():
+        try:
+            _update_source_stats(src_started, src_yield, src_err, src_label, sample_res, time_module.time())
+        except Exception as exc:
+            print(f"[SOURCE STATS] {type(exc).__name__}: {exc}")
+
     pref_type = STATE.get("preferred_type", "all")
 
     def _candidate_rank(kv):
@@ -2325,10 +2892,16 @@ async def run_scrape_and_check_job(
 
     if total_candidates == 0:
         STATE["is_running"] = False
-        await safe_edit(
-            f"{pe('⚠️')} <b>Scraping finished with 0 proxies harvested.</b>\nCheck network access and try again.",
-            reply_markup=build_main_keyboard(),
-        )
+        _commit_source_stats()
+        if skipped_seen:
+            msg_zero = (
+                f"{pe('🆕')} <b>Nothing new to check.</b>\n"
+                f"Everything scraped (<code>{skipped_seen:,}</code>) was already live in the last 24h.\n"
+                "Turn off <b>New only</b> or try again later."
+            )
+        else:
+            msg_zero = f"{pe('⚠️')} <b>Scraping finished with 0 proxies harvested.</b>\nCheck network access and try again."
+        await safe_edit(msg_zero, reply_markup=build_main_keyboard())
         return
 
     # ---------------- PHASE 2: LIVE VALIDATION & QUALITY FILTERING ----------------
@@ -2365,6 +2938,12 @@ async def run_scrape_and_check_job(
                     return
 
                 checked_count += 1
+                if proxy_str in sample_map:
+                    for _k in sample_map[proxy_str]:
+                        _r = sample_res.setdefault(_k, [0, 0])
+                        _r[0] += 1
+                        if res is not None:
+                            _r[1] += 1
                 if res is not None:
                     live_results.append(res)
                     ip_only = res["proxy"].partition(":")[0]
@@ -2447,6 +3026,25 @@ async def run_scrape_and_check_job(
                 p, pw = entry
                 await check_worker(p, pw)
 
+        # Progress backup: if the bot is killed mid-job, the live proxies found so far are recovered on restart
+        _STORE["partial"] = _partial_snapshot(live_results, checked_count, total_candidates, job_start)
+        _mark_dirty()
+        await _store_save(bot)
+
+        async def _partial_saver():
+            last_live = len(live_results)
+            try:
+                while True:
+                    await asyncio.sleep(PARTIAL_SAVE_EVERY)
+                    if len(live_results) != last_live:
+                        last_live = len(live_results)
+                        _STORE["partial"] = _partial_snapshot(live_results, checked_count, total_candidates, job_start)
+                        _mark_dirty()
+                        await _store_save(bot)
+            except asyncio.CancelledError:
+                raise
+
+        partial_task = asyncio.create_task(_partial_saver())
         worker_tasks = [asyncio.create_task(pool_worker()) for _ in range(num_workers)]
         try:
             while worker_tasks:
@@ -2460,10 +3058,18 @@ async def run_scrape_and_check_job(
                         await asyncio.wait(worker_tasks, timeout=1.0)
                     break
         finally:
+            partial_task.cancel()
             for t in worker_tasks:
                 if not t.done():
                     t.cancel()
 
+    _commit_source_stats()
+    _JOB_INFO.update(
+        checked=checked_count,
+        skipped_seen=skipped_seen,
+        skipped_sources=skipped_sources,
+        started=job_start,
+    )
     try:
         print(
             f"[FINALIZE] starting: live={len(live_results)} checked={checked_count} "
@@ -2484,6 +3090,53 @@ async def run_scrape_and_check_job(
     finally:
         STATE["is_running"] = False
         STATE["cancel_requested"] = False
+
+
+async def run_scrape_and_check_job(
+    chat_id: int,
+    message_id: int,
+    target_limit: int | None,
+    context,
+):
+    """Safe wrapper: never leaves the bot stuck in 'running', and saves what the job learned."""
+    _JOB_INFO.clear()
+    try:
+        await _run_scrape_and_check_job_impl(chat_id, message_id, target_limit, context)
+    except Exception as exc:
+        _traceback.print_exc()
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"{pe('⚠️')} Job crashed: <code>{html.escape(type(exc).__name__)}: {html.escape(str(exc))[:200]}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+        try:
+            await _deliver_partial(context.bot, "crash")   # hand over what was found before the crash
+        except Exception as exc2:
+            print(f"[RECOVERY] {type(exc2).__name__}: {exc2}")
+    finally:
+        STATE["is_running"] = False
+        STATE["cancel_requested"] = False
+    try:
+        now = time_module.time()
+        if "checked" in _JOB_INFO:
+            delivered = [p["proxy"] for p in STATE.get("live_proxies", []) if p.get("proxy")]
+            _seen_add(delivered, now)   # only what was actually delivered counts as "seen"
+            _STORE["last_job"] = {
+                "t": now,
+                "live": len(delivered),
+                "checked": int(_JOB_INFO.get("checked", 0)),
+                "dur": now - float(_JOB_INFO.get("started", now)),
+                "new_only": bool(STATE.get("new_only")),
+                "skipped_seen": int(_JOB_INFO.get("skipped_seen", 0)),
+            }
+        _STORE["partial"] = {}   # the job ended on its own, so the progress backup is no longer needed
+        _mark_dirty()
+        await _store_save(context.bot)
+    except Exception as exc:
+        print(f"[STATE] post-job save failed: {type(exc).__name__}: {exc}")
 
 
 async def run_custom_check_job(
@@ -2831,6 +3484,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not is_admin(user.id):
+        if update.message:
+            await update.message.reply_text(f"{pe('❌')} Unauthorized.", parse_mode=ParseMode.HTML)
+        return
+    await update.message.reply_text(build_status_text(), parse_mode=ParseMode.HTML)
+
+
 async def scrap_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user or not is_admin(user.id):
@@ -3021,6 +3683,60 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context=context,
             )
         )
+        return
+
+    if data == "menu:newonly":
+        STATE["new_only"] = not STATE.get("new_only", False)
+        _STORE["cfg"]["new_only"] = STATE["new_only"]
+        _mark_dirty()
+        _save_soon(context.bot)
+        await query.answer(
+            "New-only ON: proxies live in the last 24h will be skipped" if STATE["new_only"] else "New-only OFF",
+            show_alert=False,
+        )
+        try:
+            await query.edit_message_text(
+                build_main_menu_text(), parse_mode=ParseMode.HTML, reply_markup=build_main_keyboard()
+            )
+        except BadRequest:
+            pass
+        return
+
+    if data == "menu:status":
+        try:
+            await query.edit_message_text(
+                build_status_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄 Refresh", callback_data="menu:status")],
+                    [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
+                ]),
+            )
+        except BadRequest:
+            pass
+        return
+
+    if data == "menu:auto" or data.startswith("auto:"):
+        sched = _STORE["sched"]
+        if data == "auto:toggle":
+            sched["on"] = not sched.get("on", False)
+            if sched["on"]:
+                sched["last"] = time_module.time()   # first run happens one interval from now
+            _mark_dirty()
+            _save_soon(context.bot)
+        elif data.startswith("auto:h:"):
+            sched["hours"] = max(1, min(48, int(data.split(":")[2])))
+            _mark_dirty()
+            _save_soon(context.bot)
+        elif data.startswith("auto:q:"):
+            sched["qty"] = max(0, int(data.split(":")[2]))
+            _mark_dirty()
+            _save_soon(context.bot)
+        text_auto, kb_auto = build_auto_menu()
+        try:
+            await query.edit_message_text(text_auto, parse_mode=ParseMode.HTML, reply_markup=kb_auto)
+        except BadRequest:
+            pass
         return
 
     if data == "job:cancel":
@@ -3232,10 +3948,12 @@ _heartbeat_task: asyncio.Task | None = None
 
 async def _on_post_init(_app: Application):
     """Runs inside the active PTB event loop after startup."""
-    global _heartbeat_task
+    global _heartbeat_task, _scheduler_task
 
-    await _heartbeat_load(_app.bot)   # read when the previous run last was alive
-    await _heartbeat_save(_app.bot)   # mark this run as alive
+    await _heartbeat_load(_app.bot)    # last-alive time + saved memory (source stats, 24h list, settings)
+    await _heartbeat_save(_app.bot)    # mark this run as alive
+    await _startup_notice(_app.bot)    # tell the admin the bot is back
+    await _recover_interrupted_job(_app.bot)   # hand over proxies from a job that was cut off
 
     async def _heartbeat():
         try:
@@ -3254,6 +3972,8 @@ async def _on_post_init(_app: Application):
                             ctypes.CDLL("libc.so.6").malloc_trim(0)
                         except Exception:
                             pass
+                        if _STORE_DIRTY:
+                            await _store_save(_app.bot)
                     print(
                         f"[MEM] rss={_current_rss_mb():.0f}MB / "
                         f"limit={DETECTED_RAM_MB:.0f}MB | uptime={format_uptime()} | "
@@ -3263,18 +3983,21 @@ async def _on_post_init(_app: Application):
             raise
 
     _heartbeat_task = asyncio.create_task(_heartbeat())
+    _scheduler_task = asyncio.create_task(_scheduler_loop(_app))
 
 
 async def _on_shutdown(_app: Application):
     """Cancels background tasks and closes pooled httpx clients cleanly."""
-    global _heartbeat_task
-    if _heartbeat_task and not _heartbeat_task.done():
-        _heartbeat_task.cancel()
-        try:
-            await _heartbeat_task
-        except asyncio.CancelledError:
-            pass
+    global _heartbeat_task, _scheduler_task
+    for task in (_heartbeat_task, _scheduler_task):
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
     _heartbeat_task = None
+    _scheduler_task = None
 
     async with _probe_client_lock:
         clients = list(_probe_client_cache.values())
@@ -3306,6 +4029,7 @@ def main():
     app.add_error_handler(_telegram_error_handler)
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("scrap", scrap_command))
+    app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CallbackQueryHandler(callback_router))
     app.add_handler(MessageHandler(filters.Document.ALL, document_input_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input_handler))
